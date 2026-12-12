@@ -26,6 +26,9 @@ const API_URL = 'https://script.google.com/macros/s/AKfycbwzM7oBqxpjo8cWkIi3MEed
   function safeErrorText(errorCode) {
     const messages = {
       INVALID_INIT_DATA: 'Telegram не подтвердил данные запуска. Закройте Mini App и откройте его снова из бота.',
+      MISSING_INIT_DATA_FIELDS: 'Telegram передал неполные данные запуска. Закройте Mini App и откройте его снова из бота.',
+      INVALID_INIT_DATA_SIGNATURE: 'Подпись данных Telegram не прошла проверку. Перезапустите Mini App из бота; если ошибка повторяется, сообщите владельцу проекта.',
+      INVALID_AUTH_DATE: 'Telegram передал дату запуска в неверном формате. Перезапустите Mini App из бота.',
       EXPIRED_INIT_DATA: 'Данные запуска устарели. Перезапустите Mini App из бота.',
       USER_NOT_REGISTERED: 'Ваш Telegram-аккаунт пока не подключён к TrainingDiary.',
       SERVER_CONFIGURATION: 'Серверная проверка не настроена. Сообщите владельцу проекта.',
