@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101a2b">
+  <title>TrainingDiary — проверка подключения</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <main class="card">
+    <div class="eyebrow">TRAININGDIARY · ДИАГНОСТИКА</div>
+    <h1>Проверка подключения</h1>
+    <p class="intro">Проверим авторизацию Telegram и доступ сервера к вашей таблице.</p>
+    <div id="environment" class="environment" role="status">Проверяем среду…</div>
+    <button id="checkButton" type="button" disabled>Проверить подключение</button>
+    <section id="result" class="result result-idle" role="status" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span>
+      <div><strong id="resultTitle">Ожидание проверки</strong><p id="resultMessage">Нажмите кнопку, чтобы проверить подключение.</p><code id="resultCode" hidden></code></div>
+    </section>
+    <p class="privacy">Данные initData не отображаются и не сохраняются в браузере.</p>
+  </main>
+</body>
+</html>
