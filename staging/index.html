@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101a2b">
+  <title>TrainingDiary — staging диагностика</title>
+  <link rel="stylesheet" href="../styles.css">
+  <link rel="stylesheet" href="staging.css">
+  <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <script defer src="../api.js"></script>
+  <script defer src="config.js"></script>
+  <script defer src="staging.js"></script>
+</head>
+<body>
+  <main class="card">
+    <div class="eyebrow">TRAININGDIARY · STAGING</div>
+    <h1>Проверка тестовой среды</h1>
+    <p class="intro">Диагностика работает только с тестовым сервером и копией вашей таблицы.</p>
+    <div id="environment" class="environment" role="status">Проверяем среду…</div>
+    <button id="runButton" type="button" disabled>Запустить проверку</button>
+    <button id="cleanupButton" class="secondary-button" type="button" disabled>Очистить мои диагностические записи</button>
+    <section id="result" class="result result-idle" role="status" aria-live="polite">
+      <span class="status-dot" aria-hidden="true"></span>
+      <div><strong id="resultTitle">Ожидание проверки</strong><p id="resultMessage">Запустите последовательную проверку staging API.</p><code id="resultCode" hidden></code></div>
+    </section>
+    <ol id="steps" class="diagnostic-steps" aria-live="polite"></ol>
+    <p class="privacy">initData, Telegram ID и Spreadsheet ID не отображаются и не сохраняются в браузере.</p>
+  </main>
+</body>
+</html>

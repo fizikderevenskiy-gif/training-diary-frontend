@@ -4,7 +4,7 @@ Static Telegram Mini App frontend. This repository contains only public client f
 
 ## Configure the API endpoint
 
-Before publishing, open `app.js` and replace `PASTE_APPS_SCRIPT_WEB_APP_EXEC_URL_HERE` in `API_URL` with the deployed Apps Script Web App URL ending in `/exec`. Do not put credentials or spreadsheet identifiers in this file. The endpoint URL is public and is not an authentication secret.
+Before publishing, open `app.js` and verify that `API_URL` contains the current deployed Apps Script Web App URL ending in `/exec`. Do not put credentials or spreadsheet identifiers in this file. The endpoint URL is public and is not an authentication secret.
 
 ## Publish with GitHub Pages
 
@@ -14,7 +14,7 @@ Before publishing, open `app.js` and replace `PASTE_APPS_SCRIPT_WEB_APP_EXEC_URL
    ```powershell
    git remote add origin https://github.com/<GITHUB_USERNAME>/training-diary-frontend.git
    git branch -M main
-   git add index.html app.js styles.css README.md .nojekyll
+   git add index.html api.js app.js styles.css README.md .nojekyll
    git commit -m "Prepare TrainingDiary diagnostic frontend"
    git push -u origin main
    ```
@@ -28,7 +28,7 @@ Before publishing, open `app.js` and replace `PASTE_APPS_SCRIPT_WEB_APP_EXEC_URL
 From this directory, after editing frontend files:
 
 ```powershell
-git add index.html app.js styles.css README.md .nojekyll
+git add index.html api.js app.js styles.css README.md .nojekyll
 git commit -m "Update diagnostic frontend"
 git push
 ```
@@ -37,8 +37,21 @@ The repository is kept separate from the TrainingDiary backend repository. Alway
 
 ## Files and paths
 
-`index.html` references `styles.css` and `app.js` with relative paths, so the app works from a GitHub Pages project subpath such as `/training-diary-frontend/`. The official Telegram Web App SDK is loaded from `https://telegram.org/js/telegram-web-app.js?65`.
+`index.html` references `styles.css`, `api.js`, and `app.js` with relative paths, so the app works from a GitHub Pages project subpath such as `/training-diary-frontend/`. The official Telegram Web App SDK is loaded from `https://telegram.org/js/telegram-web-app.js?65`.
 
-The frontend sends only `initData`, `action: "session.check"`, `requestId`, and an empty `payload`. It does not send Telegram ID or Spreadsheet ID. Apps Script remains responsible for authentication and user-to-table routing.
+`api.js` exposes `window.TrainingDiaryApi.createClient({url})` and a reusable `request(action, payload, {requestId})` method. The diagnostic screen uses this client for `session.check`. It sends only `initData`, action, request ID, and payload; it does not send Telegram ID or Spreadsheet ID. Reuse a mutation's `requestId` when retrying the same request. Apps Script remains responsible for authentication and user-to-table routing.
+
+## Separate staging Mini App
+
+The temporary test Mini App lives under `staging/` and is served at `/staging/` by GitHub Pages. It reuses `../api.js` and `../styles.css`; it does not duplicate the production diagnostic client's implementation. `staging/config.js` contains only a placeholder for the separate staging Web App `/exec` URL and intentionally has no production fallback. Set it before publishing the staging route. The client sends only the official `Telegram.WebApp.initData` plus `staging.*` actions.
+
+`staging/staging.js` runs the CRUD diagnostic sequence and offers a cleanup action. It sends a generated `runId`; record ownership and deletion are enforced in the separate staging Apps Script project. The browser does not choose a Telegram ID or Spreadsheet ID. If configured with the working backend URL, requests still use only `staging.*`, which the production server rejects unless its own environment is explicitly configured for staging and its server-side production denylist passes.
+
+Publish steps from the repository root:
+
+1. Set the staging endpoint in `staging/config.js`.
+2. Commit/push the frontend repository manually when ready. This workspace does not publish changes.
+3. Configure the separate staging bot's Mini App URL as `https://<account>.github.io/<repo>/staging/`.
+4. Open it separately for each user and use **Очистить мои диагностические записи** after the run.
 
 Apps Script Content Service uses redirects and browser cross-origin POST behavior can vary. The request uses `text/plain` to avoid a preflight request, but the live flow must be verified in Telegram on a phone. If CORS or redirect handling blocks the response, stop and revise the integration transport before using the app.

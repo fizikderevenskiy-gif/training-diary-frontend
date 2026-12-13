@@ -1,0 +1,1 @@
+.secondary-button{margin-top:10px;border:1px solid var(--line);background:#17263d;color:var(--text);font-size:14px}.diagnostic-steps{display:grid;gap:8px;margin:18px 0 0;padding-left:22px;color:var(--muted);font-size:12px;line-height:1.45}.diagnostic-steps:empty{display:none}.step-pass{color:var(--good)}.step-fail{color:var(--bad)}
