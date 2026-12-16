@@ -43,9 +43,9 @@ The repository is kept separate from the TrainingDiary backend repository. Alway
 
 ## Separate staging Mini App
 
-The temporary test Mini App lives under `staging/` and is served at `/staging/` by GitHub Pages. It reuses `../api.js` and `../styles.css`; it does not duplicate the production diagnostic client's implementation. `staging/config.js` contains only a placeholder for the separate staging Web App `/exec` URL and intentionally has no production fallback. Set it before publishing the staging route. The client sends only the official `Telegram.WebApp.initData` plus `staging.*` actions.
+The staging pages live under `staging/`: the existing diagnostics page is `/staging/`, and the temporary app UI is `/staging/app.html`. Both use the shared `../api.js`; the app has its own `app.css` and `app.js`. `staging/config.js` must point only to the separate staging Web App `/exec` URL and has no production fallback. The app uses `Telegram.WebApp.initData` and only explicitly allowlisted `staging.app.*` actions. See [APP_README.md](staging/APP_README.md) for staging deployment and checks.
 
-`staging/staging.js` runs the CRUD diagnostic sequence and offers a cleanup action. It sends a generated `runId`; record ownership and deletion are enforced in the separate staging Apps Script project. The browser does not choose a Telegram ID or Spreadsheet ID. If configured with the working backend URL, requests still use only `staging.*`, which the production server rejects unless its own environment is explicitly configured for staging and its server-side production denylist passes.
+`staging/staging.js` runs the CRUD diagnostic sequence and offers a cleanup action. The application UI does not auto-run mutations; actions only occur after user input. It sends a generated `runId`; record ownership and deletion are enforced in the separate staging Apps Script project. The browser does not choose a Telegram ID or Spreadsheet ID. The client must be configured with the separate staging Web App URL. A production backend normally rejects `staging.*`, but the server-side staging guards are the actual protection; never treat a frontend URL check as authorization.
 
 Publish steps from the repository root:
 
