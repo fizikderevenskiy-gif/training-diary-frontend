@@ -12,3 +12,20 @@ button{min-height:44px}
 .workout-add{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:7px;align-items:center}
 .add-exercise-button{width:100%;margin-bottom:12px}
 @media(max-width:370px){.actions.two{grid-template-columns:1fr}.set-row{grid-template-columns:28px minmax(0,1fr) minmax(0,1fr) auto}.set-row input{font-size:14px;padding:10px 4px}.workout-add{grid-template-columns:minmax(0,1fr) auto}.workout-add .icon{grid-column:2}}
+input,select,textarea,.set-row input,.exercise-row input,.exercise-row select{font-size:16px}
+.modal-overlay[hidden]{display:none}
+.modal-overlay{position:fixed;inset:0;z-index:10;background:#050a14bb;display:flex;align-items:flex-end;justify-content:center;padding:12px 12px calc(12px + env(safe-area-inset-bottom))}
+.modal-panel{width:100%;max-width:640px;max-height:85dvh;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;box-shadow:0 12px 40px #0006}
+.modal-open{overflow:hidden}
+.picker-list{display:grid;gap:6px;max-height:42dvh;overflow:auto}
+.picker-item{background:#1b2b44;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px;text-align:left}
+.choose-exercise{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.spaced{margin-top:8px}
+.set-entry{padding:7px 0;border-bottom:1px solid var(--line)}
+.setForm summary{color:var(--muted);font-size:12px;cursor:pointer}
+.workout-card{scroll-margin-top:125px}
+@media(min-width:680px){.modal-overlay{align-items:center}}
+.template-card{gap:12px;align-items:center}
+.template-info{flex:1 1 0;min-width:0;overflow-wrap:anywhere}
+.template-info .note{margin-top:5px}
+.template-card .primary{flex:0 0 auto;min-width:76px;white-space:nowrap}
