@@ -9,7 +9,8 @@
   const nav = document.querySelector('.bottom-nav'), overlay = document.getElementById('overlay');
   const state = { screen: '', tab: 'home', workoutId: null, template: null, drafts: new Map(), plans: new Map(), pendingPlans: new Map(), metrics: { count: 0, ms: 0, actions: {}, hits:0, lastScreen:null }, pending: new Map(), reads:new Map(), readEpoch:0, starts:new Map() };
   const TTL = 60000;
-  let client, queue, localStore, planKey, booting=false, modalVersion = 0, sessionScope;
+  const v6=window.TrainingDiaryV6;
+  let client, queue, localStore, planKey, localState, ownSheetUrl, booting=false, modalVersion = 0, sessionScope;
   const finishing=new Set();
   const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const hasId = value => typeof value === 'string' && !!value.trim();
@@ -29,7 +30,9 @@
       START_RESULT_UNKNOWN: 'Не удалось определить результат запуска. Проверьте историю перед повтором.',
       DRAFT_SCOPE_CHANGED: 'Привязка таблицы изменилась. Черновик сохранён локально. Откройте приложение заново.',
       STAGING_DISABLED: 'Сервер staging не настроен.', USER_NOT_REGISTERED: 'Пользователь не зарегистрирован в staging.',
-      DUPLICATE_SET: 'Подход с таким номером уже существует.' };
+      DUPLICATE_SET: 'Подход с таким номером уже существует.',TEMPLATE_CONFLICT:'Шаблон изменён на сервере. Сохраните локальный черновик и сравните его с актуальной версией.',
+      START_RESULT_UNKNOWN:'Результат предыдущей попытки неизвестен. Повторите исходное действие с прежними данными или сначала проверьте историю.',
+      LOCAL_STORAGE_ERROR:'Локальное хранилище недоступно.',SAVE_PENDING:'Сначала завершите повторную отправку.' };
     return (messages[code] || error?.message || 'Операция не выполнена.') + ' [' + code + ']';
   }
   // The unverified ID is used only to discard memory on a session change.
@@ -61,12 +64,13 @@
     const key = action + '|' + JSON.stringify(data);
     let id=explicitId;
     if (mutate) {
-      id = state.pending.get(key) || client.createRequestId();
+      id = explicitId || state.pending.get(key) || client.createRequestId();
       state.pending.set(key, id);
     }
     const start = performance.now(); let serverMs=null;
     try {
       const r = await client.request('staging.app.' + action, { data }, id ? { requestId: id } : undefined);
+      state.connection='connected';
       if (!checkScope()) throw { code: 'INVALID_CONTEXT' };
       if (mutate) {
         if (['workouts.startFromTemplate','workouts.createWithExercises'].includes(action) && !hasId(r.data?.workout?.Workout_ID) ||
@@ -77,6 +81,7 @@
       serverMs=r.serverMs??null;
       return r.data;
     } catch (e) {
+      if(e.code==='NETWORK_ERROR')state.connection='offline';
       if (['INVALID_INIT_DATA','INVALID_INIT_DATA_SIGNATURE','EXPIRED_INIT_DATA','MISSING_INIT_DATA_FIELDS','INVALID_AUTH_DATE','USER_NOT_REGISTERED','INVALID_CONTEXT'].includes(e.code)) {
         if(queue)queue.close();
         cache.clear(); state.drafts.clear(); state.plans.clear(); state.pendingPlans.clear(); state.pending.clear(); state.reads.clear(); state.starts.clear(); state.freeIntent=null;
@@ -93,6 +98,7 @@
     }
   }
   function enter(screen, label, tab) {
+    if(screen!=='workout')state.editWorkout=null;
     closeModal(); state.screen = screen;
     if (tab) state.tab = tab;
     title.textContent = label;
@@ -130,6 +136,7 @@
     cache.set(key, found ? old.map(x => x[idField] === record[idField] ? { ...x, ...record } : x) : [record, ...old]);
   }
   function updateWorkout(record) {
+    invalidateHistory();
     patchList('workouts', record, 'Workout_ID');
     const active = cache.peek('active');
     if (active) cache.set('active', [record, ...active.filter(x => x.Workout_ID !== record.Workout_ID)].filter(x => x['Статус'] === 'В процессе'));
@@ -150,13 +157,16 @@
     finally { if (button && button.isConnected) button.disabled = false; }
   }
   function homeHtml() {
-    const templates = (cache.peek('templates') || []).filter(t => t['Активен']&&!t.startIssue&&hasId(t.Template_ID)&&t.exerciseCount>0).slice(0, 3);
+    const catalog=cache.peek('templates')||[],templates=(localState?.value.favorites||[]).map(id=>catalog.find(t=>t.Template_ID===id))
+      .filter(t=>t&&t['Активен']&&!t.startIssue&&hasId(t.Template_ID)&&t.exerciseCount>0);
+    const drafts=Object.entries(localState?.value.templates||{}).map(([key,d])=>'<article class="card"><strong>'+esc(d.name||'Новый шаблон')+
+      '</strong><p class="note">'+(d.id?'Редактирование шаблона':'Черновик шаблона')+'</p><div class="inline-actions"><button class="secondary" data-do="resume-template" data-id="'+esc(key)+'">Продолжить</button><button class="link-button danger-text" data-do="discard-template" data-id="'+esc(key)+'">Удалить черновик</button></div></article>').join('');
     const activeRows=cache.peek('active')||[],active=activeRows.find(w=>hasId(w.Workout_ID))||activeRows[0];
     return (active ? '<article class="card"><div class="section-title"><h2>Тренировка в процессе</h2><span class="pill">Не завершена</span></div><p class="muted">' + esc(active.Название||'Тренировка без названия') + '</p>' +
       (hasId(active.Workout_ID)?'<div class="inline-actions"><button class="primary" data-do="open-workout" data-id="' + esc(active.Workout_ID) + '">Продолжить</button><button class="danger" data-do="cancel-workout" data-id="' + esc(active.Workout_ID) + '">Отменить</button></div>':'<p class="muted">Запись без идентификатора. Проверьте её в таблице.</p>')+'</article>' : '') +
       '<section class="card"><div class="section-title"><h2>Быстрый старт</h2><button class="link-button" data-do="templates">Все шаблоны</button></div>' +
-      (templates.length ? templates.map(t => '<article class="card template-card"><div class="template-info"><strong>' + esc(t.Название) + '</strong><div class="note">' + esc(templateSummary(t)) + '</div></div><button class="primary" data-do="start-template" data-id="' + esc(t.Template_ID) + '">Старт</button></article>').join('') : empty('Нет готовых шаблонов. Создайте шаблон или начните свободную тренировку.')) +
-      '</section><div class="actions two"><button class="primary" data-do="free-workout">Свободная тренировка</button><button class="secondary" data-do="new-template">Создать шаблон</button></div>';
+      (templates.length ? templates.map(t => '<article class="card template-card"><div class="template-info"><strong>' + esc(t.Название) + '</strong><div class="note">' + esc(templateSummary(t)) + '</div></div><button class="primary" data-do="start-template" data-id="' + esc(t.Template_ID) + '">Старт</button></article>').join('') : empty('Выберите избранные шаблоны для быстрого старта в полном списке.')) +
+      '</section>'+drafts+'<div class="actions two"><button class="primary" data-do="free-workout">Свободная тренировка</button><button class="secondary" data-do="new-template">Создать шаблон</button></div>';
   }
   function showHome() {
     const ticket = enter('home', 'Главная', 'home');
@@ -176,12 +186,16 @@
     const ticket=enter('templates','Шаблоны','home');
     const paint=rows=>{
       if(!screens.current(ticket))return;
+      const favorites=localState.value.favorites;
+      rows=rows.slice().sort((a,b)=>(favorites.includes(a.Template_ID)?favorites.indexOf(a.Template_ID):99)-(favorites.includes(b.Template_ID)?favorites.indexOf(b.Template_ID):99));
       view.innerHTML='<div class="section-title"><h2>Мои шаблоны</h2><button class="primary" data-do="new-template">Создать</button></div>'+
         (rows.length?rows.map(t=>{
           const issue=t.startIssue || (!hasId(t.Template_ID)?'Нет идентификатора.':!t['Активен']?'Шаблон неактивен.':!t.exerciseCount?'В шаблоне нет упражнений.':'');
           return '<article class="card"><div class="section-title"><strong>'+esc(t.Название)+'</strong><span class="pill">'+(t['Активен']?'Активен':'Неактивен')+'</span></div><p class="note">'+esc(templateSummary(t))+'</p>'+
             (issue?'<p class="muted">'+esc(issue)+'</p>':'')+'<div class="inline-actions"><button class="primary" data-do="start-template" data-id="'+esc(t.Template_ID)+'" '+(issue?'disabled':'')+'>Начать</button>'+
             '<button class="secondary" data-do="edit-template" data-id="'+esc(t.Template_ID)+'" '+(!hasId(t.Template_ID)?'disabled':'')+'>Изменить</button>'+
+            '<button class="secondary" data-do="favorite-template" data-id="'+esc(t.Template_ID)+'" '+(issue&&!localState.value.favorites.includes(t.Template_ID)?'disabled':'')+'>'+((localState?.value.favorites||[]).includes(t.Template_ID)?'Убрать из избранного':'В избранное')+'</button>'+
+            ((localState.value.favorites||[]).includes(t.Template_ID)?'<button class="icon" data-do="favorite-up" data-id="'+esc(t.Template_ID)+'" aria-label="Выше">↑</button><button class="icon" data-do="favorite-down" data-id="'+esc(t.Template_ID)+'" aria-label="Ниже">↓</button>':'')+
             '<button class="danger" data-do="deactivate-template" data-id="'+esc(t.Template_ID)+'" '+(!t['Активен']||!hasId(t.Template_ID)?'disabled':'')+'>Деактивировать</button></div></article>';
         }).join(''):empty('Шаблонов пока нет.'))+'<button class="link-button" data-do="home">← На главную</button>';
       painted();
@@ -203,16 +217,28 @@
     loadList('exercises').then(rows => { if (screens.current(ticket)&&rows!==cached) {document.getElementById('exerciseList').innerHTML = exerciseCards(document.getElementById('exerciseSearch').value);painted();} }).catch(e => { if (screens.current(ticket)) notify(message(e), true); });
   }
   function exerciseEditor(exercise, onSaved) {
+    const key=exercise?'edit:'+exercise.Exercise_ID:'new';
+    const stored=localState?.value.exercises[key]||{};
     const version = openModal(modalHeader(exercise ? 'Изменить упражнение' : 'Новое упражнение') +
-      '<form id="exerciseEdit" class="stack"><label class="field">Название<input name="name" required maxlength="200" value="' + esc(exercise?.Название || '') + '"></label><label class="field">Комментарий<textarea name="comment" maxlength="1000">' + esc(exercise?.Комментарий || '') + '</textarea></label><button class="primary" type="submit">Сохранить</button>' +
+      '<form id="exerciseEdit" class="stack"><label class="field">Название<input name="name" required maxlength="200" value="' + esc(stored.name??exercise?.Название??'') + '"></label><label class="field">Комментарий<textarea name="comment" maxlength="1000">' + esc(stored.comment??exercise?.Комментарий??'') + '</textarea></label><button class="primary" type="submit">Сохранить</button>' +
       (exercise?.['Активно'] ? '<button type="button" class="danger" data-modal="deactivate">Деактивировать</button>' : '') + '</form>', 'Упражнение');
     const form = overlay.querySelector('form');
+    function keep(){
+      const d=localState.value.exercises[key]||{};
+      d.name=form.elements.name.value;d.comment=form.elements.comment.value;
+      localState.value.exercises[key]=d;saveLocal();return d;
+    }
+    form.oninput=keep;
     form.onsubmit = e => {
       e.preventDefault(); const name = form.elements.name.value.trim(), comment = form.elements.comment.value;
       if (!name) return;
       guardedButton(form.querySelector('[type=submit]'), 'exercise-edit-' + version, async () => {
         const payload = { Название: name, Комментарий: comment };
-        const result = exercise ? await api('exercises.update', { Exercise_ID: exercise.Exercise_ID, ...payload }, true) : await api('exercises.create', payload, true);
+        const d=keep(),requestId=localIntent(d,JSON.stringify(payload));
+        let result;
+        try{result=exercise ? await apiRequest('exercises.update', { Exercise_ID: exercise.Exercise_ID, ...payload }, true,requestId) : await apiRequest('exercises.create', payload, true,requestId);}
+        catch(e){if(definiteFailure(e)){delete d.intent;saveLocal();}throw e;}
+        delete localState.value.exercises[key];saveLocal();
         const record = { ...exercise, ...payload, ...result };
         patchList('exercises', record, 'Exercise_ID');
         if (modalVersion === version) { closeModal(); notify('Упражнение сохранено.'); if (onSaved) await onSaved(record); }
@@ -231,6 +257,17 @@
         if (modalVersion === version) { closeModal(); notify('Упражнение деактивировано.'); if (onSaved) await onSaved(null); }
       });
     });
+  }
+  function saveLocal(){
+    try{localState.save();}catch(e){notify('Не удалось сохранить локальный черновик. Проверьте другую вкладку и хранилище.',true);throw {code:'LOCAL_STORAGE_ERROR'};}
+  }
+  function localIntent(d,signature){
+    if(d.intent&&d.intent.signature!==signature)throw {code:'START_RESULT_UNKNOWN'};
+    if(!d.intent){d.intent={signature,id:client.createRequestId()};saveLocal();}
+    return d.intent.id;
+  }
+  function definiteFailure(e){
+    return ['REQUIRED_FIELD','INVALID_TYPE','INVALID_NUMBER','INVALID_INPUT','INVALID_REFERENCE','INACTIVE_REFERENCE','INVALID_STATE','INVALID_STATUS','TEMPLATE_CONFLICT','UNKNOWN_FIELD'].includes(e?.code);
   }
   function pickExercise(onPick) {
     const show = () => {
@@ -251,20 +288,31 @@
       if (overlay.querySelector('#pickerSearch')) overlay.querySelector('#pickerSearch').dispatchEvent(new Event('input'));
     }).catch(e => notify(message(e), true));
   }
+  function persistTemplate(){
+    const d=state.template;if(!d)return;
+    localState.value.templates[v6.draftKey(d.id)]=JSON.parse(JSON.stringify(d));saveLocal();
+  }
+  function clearTemplate(d){
+    delete localState.value.templates[v6.draftKey(d.id)];saveLocal();
+  }
   function showTemplateEditor(template) {
+    if(state.templateBusy){notify('Дождитесь сохранения шаблона.',true);return;}
     const ticket = enter('templateEditor', template ? 'Изменить шаблон' : 'Новый шаблон', 'home');
-    const draft = { id: template?.Template_ID || null, name: template?.Название || '', rows: [] };
+    const key=v6.draftKey(template?.Template_ID),saved=localState.value.templates[key];
+    const draft = saved?JSON.parse(JSON.stringify(saved)):{ id: template?.Template_ID || null, name: template?.Название || '', rows: [],baseline:null };
     state.template = draft;
     const initRows = async () => {
-      if (template) {
+      if (template&&!saved) {
         const key = 'template:' + template.Template_ID;
         const rows = cache.peek(key) || await cache.load(key, () => pages('templateExercises.list', { Template_ID: template.Template_ID }));
         if (!screens.current(ticket)) return;
         draft.rows = rows.slice().sort((a,b) => a['Порядок'] - b['Порядок']).map(r => ({ exerciseId: r.Exercise_ID, sets: r['Подходы'] }));
+        draft.baseline=v6.templateBaseline(template.Название,rows);
       }
       if (!screens.current(ticket)) return;
       view.innerHTML = '<form id="templateForm"><div class="field card"><label for="templateName">Название шаблона</label><input id="templateName" required maxlength="200" value="' + esc(draft.name) + '"></div><section class="card"><div class="section-title"><h2>Упражнения</h2><button type="button" class="link-button" data-do="template-add">+ Добавить</button></div><div id="templateRows" class="stack"></div></section><div class="actions"><button class="primary" type="submit">Сохранить шаблон</button><button class="secondary" type="button" data-do="today-template">Использовать только сегодня</button><button type="button" class="link-button" data-do="templates">Отмена</button></div></form>';
       drawTemplateRows();
+      if(saved)notify('Черновик восстановлен.');
     };
     if (template && !cache.peek('template:' + template.Template_ID)) loading();
     initRows().catch(e => { if (screens.current(ticket)) { notify(message(e), true); view.innerHTML = empty('Шаблон не удалось открыть.') + '<button data-do="templates">Назад</button>'; } });
@@ -273,8 +321,8 @@
     const el = document.getElementById('templateRows'); if (!el) return;
     el.innerHTML = state.template.rows.length ? state.template.rows.map((r,i) => {
       const ex = (cache.peek('exercises') || []).find(x => x.Exercise_ID === r.exerciseId);
-      return '<div class="exercise-row" data-row="' + i + '"><button type="button" class="secondary choose-exercise" data-do="template-pick" data-index="' + i + '">' + esc(ex?.Название || 'Выбрать упражнение') + '</button><input type="number" min="1" max="30" inputmode="numeric" data-sets="' + i + '" value="' + esc(r.sets) + '" aria-label="План подходов"><div class="inline-actions"><button type="button" class="icon" data-do="row-up" data-index="' + i + '">↑</button><button type="button" class="icon" data-do="row-down" data-index="' + i + '">↓</button><button type="button" class="icon" data-do="row-remove" data-index="' + i + '">×</button></div></div>';
-    }).join('') : empty('Добавьте упражнения из справочника.');
+      return '<div class="template-row" data-row="'+i+'"><div class="row-move"><button type="button" class="icon" data-do="row-up" data-index="'+i+'" '+(i===0?'disabled':'')+' aria-label="Вверх">↑</button><button type="button" class="icon" data-do="row-down" data-index="'+i+'" '+(i===state.template.rows.length-1?'disabled':'')+' aria-label="Вниз">↓</button></div><div class="row-name"><button type="button" class="secondary choose-exercise" data-do="template-pick" data-index="'+i+'">'+esc(ex?.Название||'Выбрать упражнение')+'</button><button type="button" class="link-button danger-text" data-do="row-remove" data-index="'+i+'">Удалить</button></div><div class="row-sets"><span class="note">Подходы</span><div class="set-quick"><button type="button" class="step" data-do="row-step" data-index="'+i+'" data-delta="-1">−1</button><input type="number" min="1" max="30" inputmode="numeric" data-sets="'+i+'" value="'+esc(r.sets)+'" aria-label="Подходы"><button type="button" class="step" data-do="row-step" data-index="'+i+'" data-delta="1">+1</button></div></div></div>';
+    }).join('')+'<button type="button" class="secondary" data-do="template-add">+ Добавить упражнение</button>' : empty('Добавьте упражнения из справочника.')+'<button type="button" class="secondary" data-do="template-add">+ Добавить упражнение</button>';
   }
   function templatePayload() {
     const d = state.template;
@@ -286,26 +334,36 @@
   async function saveTemplate() {
     const p = templatePayload(); if (!p) return;
     const d = state.template, ticket = screens.version;
+    if(!d.id&&p.rows.length>10){notify('Новый шаблон может содержать до 10 строк.',true);return;}
+    const replacement=d.id?{Template_ID:d.id,Название:p.name,Упражнения:p.rows,expected:d.baseline}:null;
+    if(replacement&&encodeURIComponent(JSON.stringify({data:replacement})).replace(/%[0-9A-F]{2}|./g,'x').length>3500){
+      notify('Шаблон превышает размер одного запроса. Черновик сохранён локально.',true);return;
+    }
+    persistTemplate();
+    const requestId=localIntent(d,'save:'+JSON.stringify(p));persistTemplate();
+    try{
     if (!d.id) {
-      if (p.rows.length > 10) { notify('За один запрос можно создать до 10 строк шаблона.', true); return; }
-      const result = await api('templates.createWithExercises', { Название: p.name, Упражнения: p.rows }, true);
+      const result = await apiRequest('templates.createWithExercises', { Название: p.name, Упражнения: p.rows }, true,requestId);
       patchList('templates', { ...result.template, exerciseCount:p.rows.length, plannedSetCount:p.rows.reduce((sum,r) => sum + r['Подходы'],0),startIssue:'' }, 'Template_ID');
     } else {
-      const key = 'template:' + d.id;
-      const old = cache.peek(key) || await cache.load(key, () => pages('templateExercises.list', { Template_ID: d.id }));
-      await api('templates.update', { Template_ID: d.id, Название: p.name }, true);
-      try {
-        for (const r of old) await api('templateExercises.remove', { TemplateExercise_ID: r.TemplateExercise_ID }, true);
-        for (const r of p.rows) await api('templateExercises.create', { Template_ID: d.id, ...r }, true);
-      } catch (_) {
-        throw { code: 'PARTIAL_WRITE' };
-      } finally { cache.invalidate(key); cache.invalidate('templates'); }
+      try{await apiRequest('templates.replace',replacement,true,requestId);}
+      finally{cache.invalidate('template:'+d.id);cache.invalidate('templates');}
     }
-    notify('Шаблон сохранён.'); if (screens.current(ticket)) showTemplates();
+    clearTemplate(d);notify('Шаблон сохранён.'); if (screens.current(ticket)) showTemplates();
+    }catch(e){if(definiteFailure(e)){delete d.intent;persistTemplate();}throw e;}
+  }
+  async function templateAction(fn){
+    if(state.templateBusy)return;
+    state.templateBusy=true;
+    const form=document.getElementById('templateForm'),controls=form?[...form.querySelectorAll('input,button')].filter(el=>!el.disabled):[];
+    controls.forEach(el=>{el.disabled=true;});
+    try{return await fn();}finally{state.templateBusy=false;controls.forEach(el=>{el.disabled=false;});}
   }
 
 
   function setStatus(e){
+    if(e.manual&&e.deleted)return 'Будет удалено при сохранении';
+    if(e.manual&&e.dirty)return 'Локальные изменения';
     const labels={empty:'',waiting:'Ожидает сохранения',saving:'Сохраняется…',saved:'Сохранено',error:'Ошибка сохранения',invalid:e.error?.message||'Проверьте поля',conflict:'Изменено на сервере','storage-error':'Локальное хранилище недоступно или изменилось. Скопируйте введённые значения перед перезапуском.',deleted:''};
     return labels[e.status]||'';
   }
@@ -314,7 +372,7 @@
   }
   function setChanged(e){
     const key='workout:'+e.workout,b=cache.peek(key);
-    if(b&&e.server){cache.set(key,{...b,sets:[...b.sets.filter(s=>s.Set_ID!==e.server.Set_ID),e.server]});delete e.server;}
+    if(e.server){invalidateHistory();if(b)cache.set(key,{...b,sets:[...b.sets.filter(s=>s.Set_ID!==e.server.Set_ID),e.server]});delete e.server;}
     if(b&&e.status==='deleted')cache.set(key,{...b,sets:b.sets.filter(s=>s.Set_ID!==e.setId)});
     if(state.screen!=='workout'||state.workoutId!==e.workout)return;
     const f=findSetForm(e);if(!f)return;
@@ -328,22 +386,23 @@
     for(const b of f.querySelectorAll('[data-conflict]'))b.hidden=e.status!=='conflict';
   }
   function setRowHtml(id,we,n,saved,editable){
-    const e=queue.hydrate(id,we,n,saved),v=e.values;
-    if(!editable)return '<div class="set-entry">Подход '+n+' · '+esc(v.reps)+' повт. · '+esc(v.weight||'—')+' кг</div>';
+    const e=editable?queue.hydrate(id,we,n,saved):null,v=editable?e.values:window.TrainingDiarySetSync.valuesOf(saved);
+    if(!editable)return '<div class="set-entry"><strong>Подход '+n+'</strong> · '+esc(v.reps)+' повт. · '+esc(v.weight===''?'вес не указан':v.weight+' кг')+
+      (v.rest!==''?' · '+esc(v.rest)+' сек':'')+(v.rir!==''?' · RIR '+esc(v.rir):'')+(v.comment?'<div class="note">'+esc(v.comment)+'</div>':'')+'</div>';
     const attrs=' data-workout="'+esc(id)+'" data-we="'+esc(we)+'" data-number="'+n+'"';
     const step=(f,d,label)=>'<button type="button" class="step" data-do="step-set" data-field="'+f+'" data-delta="'+d+'">'+label+'</button>';
     const quick=(f,n)=>'<button type="button" class="step" data-do="quick-set" data-field="'+f+'" data-value="'+n+'">'+n+'</button>';
     const input=(f,attrs,placeholder)=>'<input name="'+f+'" '+attrs+' placeholder="'+placeholder+'" value="'+esc(v[f])+'" aria-label="'+placeholder+'">';
-    return '<form class="setForm stack set-entry"'+attrs+'><div class="set-row"><span class="set-label">'+n+'</span>'+
-      '<div class="set-control">'+step('reps',-1,'−')+input('reps','type="number" min="1" step="1" inputmode="numeric"','Повторения')+step('reps',1,'+')+'</div>'+
-      '<div class="set-control">'+input('weight','type="number" min="0" step="any" inputmode="decimal"','Вес кг')+'</div></div>'+
-      '<div class="set-quick">'+step('weight',-5,'−5')+step('weight',-1,'−1')+step('weight',1,'+1')+step('weight',5,'+5')+' кг</div>'+
+    return '<form class="setForm stack set-entry"'+attrs+'><span class="set-label">Подход '+n+'</span><div class="set-fields">'+
+      '<div class="set-field"><span>Повторения</span><div class="set-control">'+step('reps',-1,'−')+input('reps','type="number" min="1" step="1" inputmode="numeric"','Повторения')+step('reps',1,'+')+'</div></div>'+
+      '<div class="set-field"><span>Вес, кг</span>'+input('weight','type="number" min="0" step="any" inputmode="decimal"','Вес кг')+
+      '<div class="set-quick">'+step('weight',-5,'−5')+step('weight',-1,'−1')+step('weight',1,'+1')+step('weight',5,'+5')+'</div></div></div>'+
       '<details '+(e.details?'open':'')+'><summary>Отдых, RIR, комментарий</summary><div class="set-extra">'+
-      input('rest','type="number" min="0" step="1" inputmode="numeric"','Отдых, сек')+
-      '<div class="set-quick">'+step('rest',-10,'−10')+step('rest',10,'+10')+quick('rest',60)+quick('rest',90)+quick('rest',120)+'</div>'+
-      input('rir','type="number" min="0" max="10" step="1" inputmode="numeric"','RIR')+
-      '<div class="set-quick">'+step('rir',-1,'−1')+step('rir',1,'+1')+quick('rir',1)+quick('rir',2)+quick('rir',3)+'</div>'+
-      input('comment','type="text" maxlength="1000"','Комментарий')+'</div></details>'+
+      '<div class="set-field"><span>Отдых, сек</span><div class="set-control">'+input('rest','type="number" min="0" step="1" inputmode="numeric"','Отдых, сек')+step('rest',-10,'−10')+step('rest',10,'+10')+'</div>'+
+      '<div class="set-quick">'+quick('rest',60)+quick('rest',90)+quick('rest',120)+'</div></div>'+
+      '<div class="set-field"><span>RIR</span><div class="set-control">'+input('rir','type="number" min="0" max="10" step="1" inputmode="numeric"','RIR')+step('rir',-1,'−1')+step('rir',1,'+1')+'</div>'+
+      '<div class="set-quick">'+quick('rir',1)+quick('rir',2)+quick('rir',3)+'</div></div>'+
+      '<div class="set-field"><span>Комментарий</span>'+input('comment','type="text" maxlength="1000"','Комментарий')+'</div></div></details>'+
       '<div class="set-meta"><span class="set-status" role="status">'+esc(setStatus(e))+'</span>'+
       '<button type="button" class="link-button" data-do="retry-set" '+(!['error','invalid'].includes(e.status)?'hidden':'')+'>Повторить</button>'+
       '<button type="button" class="link-button" data-do="resolve-server" data-conflict '+(e.status!=='conflict'?'hidden':'')+'>С сервера</button>'+
@@ -352,25 +411,60 @@
   }
   function exerciseCard(id,x,bundle){
     const we=x.WorkoutExercise_ID,saved=bundle.sets.filter(s=>s.WorkoutExercise_ID===we);
-    const editable=['В процессе','Завершена'].includes(bundle.workout['Статус']);
+    const editable=bundle.workout['Статус']==='В процессе'||state.editWorkout===id;
     const planned=(state.plans.get(id)||{})[we]||0;
-    const numbers=new Set([1,...saved.map(s=>Number(s['Номер подхода']))]);
-    for(let n=1;n<=Math.min(planned,30);n++)numbers.add(n);
-    for(const e of queue.entries.values())if(e.workout===id&&e.exercise===we&&(e.dirty||e.pending))numbers.add(e.number);
+    const numbers=new Set([...(editable?[1]:[]),...saved.map(s=>Number(s['Номер подхода']))]);
+    if(editable)for(let n=1;n<=Math.min(planned,30);n++)numbers.add(n);
+    if(editable)for(const e of queue.entries.values())if(e.workout===id&&e.exercise===we&&(e.dirty||e.pending))numbers.add(e.number);
     const rows=[...numbers].sort((a,b)=>a-b).map(n=>setRowHtml(id,we,n,saved.find(s=>Number(s['Номер подхода'])===n),editable)).join('');
     return '<section class="card workout-card" data-card="'+esc(we)+'"><h2>'+esc(x['Название на момент тренировки'])+
-      '</h2><div class="set-entries">'+rows+'</div>'+(editable?'<button class="link-button" data-do="extra-set" data-we="'+esc(we)+'">+ Подход</button>':'')+'</section>';
+      '</h2><div class="previous-results" data-previous="'+esc(we)+'"></div><div class="set-entries">'+rows+'</div>'+(editable?'<button class="link-button" data-do="extra-set" data-we="'+esc(we)+'">+ Подход</button>':'')+'</section>';
   }
   function drawWorkout(id,bundle){
     const active=bundle.workout['Статус']==='В процессе';
-    view.innerHTML='<div class="workout-head"><strong>'+esc(bundle.workout.Название)+'</strong><div class="inline-actions spaced">'+
-      (active?'<button class="primary" data-do="finish">Завершить</button><button class="danger" data-do="cancel-workout" data-id="'+esc(id)+'">Отменить</button>':'<span class="pill">'+esc(bundle.workout['Статус'])+'</span>')+
+    const completed=bundle.workout['Статус']==='Завершена',editing=state.editWorkout===id;
+    view.innerHTML='<div class="workout-head"><strong>'+esc(bundle.workout.Название)+'</strong>'+(editing?'<p class="note">Редактирование завершённой тренировки</p>':'')+'<div class="inline-actions spaced">'+
+      (active?'<button class="primary" data-do="finish">Завершить</button><button class="danger" data-do="cancel-workout" data-id="'+esc(id)+'">Отменить</button>':'<span class="pill">'+esc(bundle.workout['Статус'])+'</span>'+
+      (completed?(editing?'<button class="primary" data-do="save-completed">Сохранить изменения</button><button class="secondary" data-do="cancel-edit">Отмена</button>':'<button class="secondary" data-do="edit-completed">Редактировать</button>'+([...queue.entries.values()].some(e=>e.workout===id&&e.manual&&(e.dirty||e.pending))?'<span class="note">Есть локальные изменения</span>':'')):'') )+
       '<button class="link-button" data-do="home">Главная</button></div></div><div id="workoutCards">'+
-      bundle.exercises.slice().sort((a,b)=>a['Порядок']-b['Порядок']).map(x=>exerciseCard(id,x,bundle)).join('')+'</div>'+
+      bundle.exercises.slice().sort((a,b)=>a['Порядок']-b['Порядок']).map(x=>exerciseCard(id,x,bundle)).join('')+'</div><div id="pendingAdditions"></div>'+
       (active?'<button class="secondary add-exercise-button" data-do="add-workout-exercise">+ Упражнение</button>':'');painted();
     if(finishing.has(id))for(const f of view.querySelectorAll('.setForm'))for(const el of f.querySelectorAll('input,button'))el.disabled=true;
+    if(active){loadPrevious(id);drawPendingAdditions(id);}
+  }
+  function redrawWorkoutInPlace(id,bundle){
+    const y=window.scrollY;drawWorkout(id,bundle);
+    if(Number.isFinite(y))window.scrollTo(0,y);
+  }
+  function drawPendingAdditions(id){
+    if(state.screen!=='workout'||state.workoutId!==id)return;
+    const el=document.getElementById('pendingAdditions');if(!el)return;
+    el.innerHTML=Object.entries(localState.value.operations).filter(([k,v])=>k.startsWith('add:')&&v.payload?.Workout_ID===id)
+      .map(([,v])=>'<p class="note">'+esc(v.payload['Название на момент тренировки'])+' · результат отправки не подтверждён <button class="link-button" data-do="retry-add-exercise" data-id="'+esc(v.payload.Exercise_ID)+'">Повторить</button></p>').join('');
+  }
+  const previousKeys=new Set();
+  function invalidateHistory(){
+    for(const k of previousKeys)cache.invalidate(k);
+    previousKeys.clear();
+    for(const k of state.historyKeys||[])cache.invalidate(k);
+  }
+  function loadPrevious(id){
+    const key='previous:'+id;previousKeys.add(key);
+    const paint=data=>{
+      if(state.screen!=='workout'||state.workoutId!==id||!data?.results)return;
+      for(const el of view.querySelectorAll('[data-previous]')){
+        const r=data.results[el.dataset.previous];
+        el.innerHTML=r?'<details><summary>Предыдущий результат · '+esc(new Date(r.date).toLocaleDateString('ru-RU'))+' · '+esc(v6.summarize(r.sets))+'</summary>'+
+          r.sets.map(s=>'<p class="note">'+esc(s['Повторения'])+' повт. · '+esc(s['Вес, кг']===''||s['Вес, кг']==null?'вес не указан':s['Вес, кг']+' кг')+
+          (s['Отдых, сек']!==''&&s['Отдых, сек']!=null?' · '+esc(s['Отдых, сек'])+' сек':'')+
+          (s.RIR!==''&&s.RIR!=null?' · RIR '+esc(s.RIR):'')+(s.Комментарий?' · '+esc(s.Комментарий):'')+'</p>').join('')+'</details>':'<span class="note">Нет предыдущих результатов</span>';
+      }
+    };
+    const cached=cache.peek(key);if(cached)paint(cached);
+    if(!cache.fresh(key,TTL))cache.load(key,()=>api('workout.previous',{Workout_ID:id})).then(paint).catch(()=>{});
   }
   function showWorkout(id){
+    if(state.workoutId!==id)state.editWorkout=null;
     const ticket=enter('workout','Тренировка');state.workoutId=id;
     const key='workout:'+id,cached=cache.peek(key);
     const accept=b=>{if(state.pendingPlans.has(id)){state.plans.set(id,core.planForSnapshots(b.exercises,state.pendingPlans.get(id)));state.pendingPlans.delete(id);persistPlans();}};
@@ -399,15 +493,26 @@
       const marker=client.createRequestId(),cards=document.getElementById('workoutCards');
       if(screens.current(ticket)&&cards)cards.insertAdjacentHTML('beforeend','<section class="card workout-card muted" data-pending-exercise="'+esc(marker)+'">'+esc(exercise.Название)+' · Сохраняется…</section>');
       try{
-      const row = await api('workoutExercises.create', { Workout_ID: id, Exercise_ID: exercise.Exercise_ID,
-        'Название на момент тренировки': exercise.Название, 'Порядок': Math.max(0,...bundle.exercises.map(x => Number(x['Порядок']))) + 1 }, true);
+      const opKey='add:'+id+':'+exercise.Exercise_ID;
+      const op=localState.value.operations[opKey]||{payload:{Workout_ID:id,Exercise_ID:exercise.Exercise_ID,
+        'Название на момент тренировки':exercise.Название,'Порядок':Math.max(0,...bundle.exercises.map(x=>Number(x['Порядок'])))+1}};
+      localState.value.operations[opKey]=op;
+      const requestId=localIntent(op,JSON.stringify(op.payload));saveLocal();
+      let row;
+      try{row=await apiRequest('workoutExercises.create',op.payload,true,requestId);}
+      catch(e){if(definiteFailure(e)){delete localState.value.operations[opKey];saveLocal();}throw e;}
+      delete localState.value.operations[opKey];saveLocal();
       const latest = cache.peek(key) || bundle;
       const updated = { ...latest, exercises: [...latest.exercises.filter(x => x.WorkoutExercise_ID !== row.WorkoutExercise_ID), row] };
       cache.set(key, updated);
-      if (screens.current(ticket)) document.getElementById('workoutCards').insertAdjacentHTML('beforeend', exerciseCard(id,row,updated));
+      invalidateHistory();
+      if (screens.current(ticket)&&![...view.querySelectorAll('[data-card]')].some(el=>el.dataset.card===row.WorkoutExercise_ID))
+        document.getElementById('workoutCards').insertAdjacentHTML('beforeend', exerciseCard(id,row,updated));
+      if(screens.current(ticket))loadPrevious(id);
       notify('Упражнение добавлено.');
       }finally{
         if(screens.current(ticket))for(const el of document.querySelectorAll('[data-pending-exercise]'))if(el.dataset.pendingExercise===marker)el.remove();
+        drawPendingAdditions(id);
       }
     });
   }
@@ -425,39 +530,56 @@
   async function startTemplate(id) {
     if(!hasId(id))throw {code:'INVALID_REFERENCE'};
     const ticket=screens.version,key='template:'+id;
-    const date=state.starts.get(key)||new Date().toISOString();state.starts.set(key,date);
+    const op=localState.value.operations['start:'+id]||{date:new Date().toISOString()};
+    localState.value.operations['start:'+id]=op;
+    const requestId=localIntent(op,key);saveLocal();const date=op.date;
     try{
-      const result=await api('workouts.startFromTemplate',{Template_ID:id,'Дата и время начала':date},true);
-      const w=acceptStarted(result);state.starts.delete(key);
+      const result=await apiRequest('workouts.startFromTemplate',{Template_ID:id,'Дата и время начала':date},true,requestId);
+      const w=acceptStarted(result);delete localState.value.operations['start:'+id];saveLocal();
       if(!result.plannedSets){
         try{const rows=cache.peek(key)||await cache.load(key,()=>pages('templateExercises.list',{Template_ID:id}));state.pendingPlans.set(w.Workout_ID,rows);}
         catch(_){notify('Тренировка запущена. План загрузить не удалось.',true);}
       }
       if(screens.current(ticket))showWorkout(w.Workout_ID);
-    }catch(e){if(!['NETWORK_ERROR','INVALID_SERVER_RESPONSE','START_RESULT_UNKNOWN','IDEMPOTENCY_INDETERMINATE','PARTIAL_WRITE'].includes(e.code))state.starts.delete(key);throw e;}
+    }catch(e){if(definiteFailure(e)){delete localState.value.operations['start:'+id];saveLocal();}throw e;}
   }
   async function startOneOff() {
     const p=templatePayload();if(!p)return;
-    const ticket=screens.version,d=state.template,signature=JSON.stringify(p);
+    const ticket=screens.version,d=state.template,signature='today:'+JSON.stringify(p);
     if(d.intent&&d.intent.signature!==signature)throw {code:'START_RESULT_UNKNOWN'};
-    if(!d.intent)d.intent={signature,date:new Date().toISOString()};
+    const requestId=localIntent(d,signature);
+    if(!d.intent.date)d.intent.date=new Date().toISOString();
+    persistTemplate();
     try{
-      const result=await api('workouts.createWithExercises',{Название:p.name,'Дата и время начала':d.intent.date,Упражнения:p.rows},true);
-      const w=acceptStarted(result);delete d.intent;
+      const result=await apiRequest('workouts.createWithExercises',{Название:p.name,'Дата и время начала':d.intent.date,Упражнения:p.rows},true,requestId);
+      const w=acceptStarted(result);clearTemplate(d);delete d.intent;
       if(screens.current(ticket))showWorkout(w.Workout_ID);
-    }catch(e){if(!['NETWORK_ERROR','INVALID_SERVER_RESPONSE','START_RESULT_UNKNOWN','IDEMPOTENCY_INDETERMINATE','PARTIAL_WRITE'].includes(e.code))delete d.intent;throw e;}
+    }catch(e){if(definiteFailure(e)){delete d.intent;persistTemplate();}throw e;}
   }
 
   function showHistory() {
     const ticket = enter('history', 'История', 'history');
-    const paint = rows => { if (!screens.current(ticket)) return;
-      view.innerHTML = rows.length ? rows.map(w => '<article class="card"><div class="section-title"><strong>' + esc(w.Название) +
-        '</strong><span class="pill">' + esc(w['Статус']) + '</span></div><p class="muted">' + esc(w['Дата и время начала']) + '</p>' +
-        '<button class="secondary" data-do="open-workout" data-id="' + esc(w.Workout_ID) + '">Открыть</button></article>').join('') : empty('Тренировок пока нет.');
+    const f=state.historyFilter||{query:'',period:'all',templateId:'',exerciseId:'',status:'visible'};
+    state.historyFilter=f;const offset=state.historyOffset||0;
+    const options=(rows,id,label,selected)=>'<option value="">Все</option>'+rows.filter(r=>hasId(r[id])).map(r=>'<option value="'+esc(r[id])+'" '+(r[id]===selected?'selected':'')+'>'+esc(r[label])+'</option>').join('');
+    view.innerHTML='<form id="historyFilter" class="card stack"><label class="field">Название<input name="query" maxlength="200" value="'+esc(f.query)+'"></label>'+
+      '<label class="field">Период<select name="period">'+[['all','Всё время'],['month','Текущий месяц'],['30days','Последние 30 дней']].map(([v,l])=>'<option value="'+v+'" '+(f.period===v?'selected':'')+'>'+l+'</option>').join('')+'</select></label>'+
+      '<label class="field">Шаблон<select name="templateId">'+options(cache.peek('templates')||[],'Template_ID','Название',f.templateId)+'</select></label>'+
+      '<label class="field">Упражнение<select name="exerciseId">'+options(cache.peek('exercises')||[],'Exercise_ID','Название',f.exerciseId)+'</select></label>'+
+      '<label class="field">Статус<select name="status">'+[['visible','Без отменённых'],['all','Все'],['В процессе','В процессе'],['Завершена','Завершена'],['Отменена','Отменена'],['Запланирована','Запланирована']].map(([v,l])=>'<option value="'+v+'" '+(f.status===v?'selected':'')+'>'+l+'</option>').join('')+'</select></label>'+
+      '<button class="secondary" type="submit">Применить фильтры</button></form><div id="historyResults"></div>';
+    const key='history:'+JSON.stringify([f,offset]);(state.historyKeys||=new Set()).add(key);
+    const paint=page=>{
+      if(!screens.current(ticket))return;
+      const el=document.getElementById('historyResults');if(!el)return;
+      el.innerHTML=(page.records.length?page.records.map(w=>'<article class="card"><div class="section-title"><strong>'+esc(w.Название)+'</strong><span class="pill">'+esc(w['Статус'])+'</span></div>'+
+        '<p class="muted">'+esc(new Date(w['Дата и время начала']).toLocaleString('ru-RU'))+'</p><p class="note">Упражнений: '+esc(w.exerciseCount)+' · Выполнено подходов: '+esc(w.setCount)+'</p>'+
+        '<button class="secondary" data-do="open-workout" data-id="'+esc(w.Workout_ID)+'">Открыть</button></article>').join(''):empty('Тренировок по выбранным условиям нет.'))+
+        '<div class="inline-actions"><button class="secondary" data-do="history-prev" '+(offset===0?'disabled':'')+'>Назад</button><button class="secondary" data-do="history-next" '+(offset+page.records.length>=page.total?'disabled':'')+'>Далее</button></div>';
       painted();
     };
-    if (cache.peek('workouts')) paint(cache.peek('workouts')); else loading();
-    loadList('workouts').then(paint).catch(e => { if (screens.current(ticket)) notify(message(e), true); });
+    const cached=cache.peek(key);if(cached)paint(cached);else document.getElementById('historyResults').innerHTML='<div class="loading">Загрузка…</div>';
+    if(!cache.fresh(key,TTL))cache.load(key,()=>api('history.list',{...f,limit:20,offset})).then(paint).catch(e=>{if(screens.current(ticket))notify(message(e),true);});
   }
   function showMuscles(id) {
     const ticket = enter('muscles', 'Мышечные группы', 'exercises');
@@ -480,16 +602,24 @@
   }
   function showProfile() {
     enter('profile','Профиль','profile');
-    view.innerHTML = '<article class="card"><h2>Staging-профиль</h2><p class="muted">Запросов API: ' + state.metrics.count +
+    const pending=[...queue.entries.values()].filter(e=>e.dirty||e.pending).length;
+    const drafts=Object.keys(localState.value.templates).length+Object.keys(localState.value.exercises).length;
+    const manual=[...new Set([...queue.entries.values()].filter(e=>e.manual&&(e.dirty||e.pending)).map(e=>e.workout))];
+    view.innerHTML = '<article class="card"><h2>Staging-профиль</h2><p class="muted">Подключение: '+(navigator.onLine===false||state.connection==='offline'?'нет связи':'авторизован')+
+      '</p><p class="muted">Ожидают сохранения: '+pending+' · Локальных черновиков: '+drafts+'</p><div class="inline-actions"><button class="secondary" data-do="retry-sync">Повторить отправку</button><button class="secondary" data-do="templates">Избранные шаблоны</button></div>'+
+      manual.map(w=>'<p class="note">Черновик завершённой тренировки <button class="link-button" data-do="open-workout" data-id="'+esc(w)+'">Открыть</button></p>').join('')+
+      (ownSheetUrl?'<p><a class="link-button" href="'+esc(ownSheetUrl)+'" target="_blank" rel="noopener noreferrer">Открыть свою таблицу</a></p>':'')+
+      '<p class="note">Избранное и черновики хранятся на этом устройстве.</p><p class="note">Версия 6 · Staging</p></article>'+
+      '<details class="card"><summary>Диагностика производительности</summary><p class="muted">Запросов API: ' + state.metrics.count +
       ' · среднее время ' + (state.metrics.count ? Math.round(state.metrics.ms / state.metrics.count) : 0) +
       ' мс</p><p class="muted">Попаданий в кеш: ' + state.metrics.hits + '</p><p class="muted">Последний экран: ' + esc(state.metrics.lastScreen?.name||'—') + ' · ' + (state.metrics.lastScreen?.ms??'—') + ' мс</p></article>' +
-      '<section class="card"><h2>Запросы</h2>' + Object.entries(state.metrics.actions).map(([name,m])=>'<p class="note">'+esc(name)+' · '+m.count+' запросов · последний '+m.lastMs+' мс · сервер '+(m.serverMs??'—')+' мс</p>').join('') + '</section><button class="secondary" data-do="check-session">Проверить подключение</button>';
+      '<section><h2>Запросы</h2>' + Object.entries(state.metrics.actions).map(([name,m])=>'<p class="note">'+esc(name)+' · '+m.count+' запросов · последний '+m.lastMs+' мс · сервер '+(m.serverMs??'—')+' мс</p>').join('') + '</section></details><button class="secondary" data-do="check-session">Проверить подключение</button>';
   }
   view.addEventListener('input', e => {
     const el = e.target;
     if (el.id === 'exerciseSearch') document.getElementById('exerciseList').innerHTML = exerciseCards(el.value);
-    if (el.id === 'templateName' && state.template) state.template.name = el.value;
-    if (el.matches('[data-sets]') && state.template) state.template.rows[Number(el.dataset.sets)].sets = el.value;
+    if (el.id === 'templateName' && state.template){state.template.name=el.value;persistTemplate();}
+    if (el.matches('[data-sets]') && state.template){state.template.rows[Number(el.dataset.sets)].sets=el.value;persistTemplate();}
     const form=el.closest('.setForm');
     if(form&&el.name&&!finishing.has(form.dataset.workout))editSet(form,el.name,el.value);
   });
@@ -499,21 +629,26 @@
     if(row){row.details=e.target.open;try{queue.persist();}catch(_){notify('Не удалось сохранить локальный черновик.',true);}}
   },true);
   function editSet(f,field,value){
-    try{queue.edit(f.dataset.workout,f.dataset.we,Number(f.dataset.number),field,value);}
+    try{queue.edit(f.dataset.workout,f.dataset.we,Number(f.dataset.number),field,value,state.editWorkout===f.dataset.workout);}
     catch(e){notify(e.code==='LOCAL_STORAGE_CONFLICT'?'Черновики изменились в другой вкладке. Скопируйте введённые значения перед перезапуском.':'Локальное хранилище недоступно. Проверьте свободное место.',true);}
   }
   view.addEventListener('submit', e => {
     e.preventDefault(); const f = e.target;
-    if (f.id === 'templateForm') return guardedButton(f.querySelector('[type=submit]'), 'save-template', saveTemplate);
+    if (f.id === 'templateForm') return guardedButton(f.querySelector('[type=submit]'), 'save-template', ()=>templateAction(saveTemplate));
+    if(f.id==='historyFilter'){
+      const e=f.elements;state.historyFilter={query:e.query.value,period:e.period.value,templateId:e.templateId.value,exerciseId:e.exerciseId.value,status:e.status.value};
+      state.historyOffset=0;showHistory();return;
+    }
     if (f.matches('.setForm')) return;
     if (f.id === 'freeWorkoutForm') return guardedButton(f.querySelector('[type=submit]'), 'free-workout', async () => {
       const ticket = screens.version, name=f.elements.name.value.trim();
-      if(state.freeIntent&&state.freeIntent.name!==name)throw {code:'START_RESULT_UNKNOWN'};
-      if(!state.freeIntent)state.freeIntent={name,date:new Date().toISOString()};
+      const op=localState.value.operations.free||{name,date:new Date().toISOString()};
+      if(op.name!==name)throw {code:'START_RESULT_UNKNOWN'};
+      localState.value.operations.free=op;const requestId=localIntent(op,name);saveLocal();
       try{
-        const w = await api('workouts.create', { 'Дата и время начала': state.freeIntent.date, Название:name, 'Статус': 'В процессе' }, true);
-        state.freeIntent=null;updateWorkout(w); if (screens.current(ticket)) showWorkout(w.Workout_ID);
-      }catch(e){if(!['NETWORK_ERROR','INVALID_SERVER_RESPONSE','IDEMPOTENCY_INDETERMINATE','PARTIAL_WRITE'].includes(e.code))state.freeIntent=null;throw e;}
+        const w = await apiRequest('workouts.create', { 'Дата и время начала': op.date, Название:name, 'Статус': 'В процессе' }, true,requestId);
+        delete localState.value.operations.free;saveLocal();updateWorkout(w); if (screens.current(ticket)) showWorkout(w.Workout_ID);
+      }catch(e){if(definiteFailure(e)){delete localState.value.operations.free;saveLocal();}throw e;}
     });
     if (f.id === 'muscleForm') return guardedButton(f.querySelector('[type=submit]'), 'save-muscle', async () => {
       const id = state.muscleExercise, ticket = screens.version;
@@ -566,25 +701,46 @@
       case 'templates': return showTemplates();
       case 'exercises': return showExercises();
       case 'new-template': return showTemplateEditor(null);
-      case 'edit-template': return showTemplateEditor((cache.peek('templates') || []).find(t => t.Template_ID === id));
-      case 'template-add': return pickExercise(x => { state.template.rows.push({ exerciseId: x.Exercise_ID, sets: 3 }); drawTemplateRows(); });
-      case 'template-pick': return pickExercise(x => { state.template.rows[i].exerciseId = x.Exercise_ID; drawTemplateRows(); });
-      case 'row-remove': state.template.rows.splice(i,1); return drawTemplateRows();
+      case 'edit-template': {
+        const t=(cache.peek('templates')||[]).find(t=>t.Template_ID===id);
+        if(t)return showTemplateEditor(t);notify('Шаблон не найден в справочнике.',true);return;
+      }
+      case 'resume-template': {
+        const d=localState.value.templates[id];if(d)return showTemplateEditor(d.id?{Template_ID:d.id,Название:d.name}:null);return;
+      }
+      case 'discard-template':
+        if(window.confirm('Удалить локальный черновик? Уже отправленные запросы это не отменит.')){delete localState.value.templates[id];saveLocal();showHome();}return;
+      case 'favorite-template':
+        if(!localState.favorite(id)){notify('Можно выбрать до трёх шаблонов.',true);return;}return showTemplates();
+      case 'favorite-up': case 'favorite-down':
+        localState.moveFavorite(id,action==='favorite-up'?-1:1);return showTemplates();
+      case 'template-add': return pickExercise(x => { state.template.rows.push({ exerciseId: x.Exercise_ID, sets: 3 }); persistTemplate();drawTemplateRows(); });
+      case 'template-pick': return pickExercise(x => { state.template.rows[i].exerciseId = x.Exercise_ID; persistTemplate();drawTemplateRows(); });
+      case 'row-remove': state.template.rows.splice(i,1);persistTemplate();return drawTemplateRows();
+      case 'row-step': {
+        const r=state.template.rows[i];if(!r)return;
+        r.sets=Math.max(1,Math.min(30,(Number(r.sets)||1)+Number(b.dataset.delta)));persistTemplate();return drawTemplateRows();
+      }
       case 'row-up': case 'row-down': {
         const j = i + (action === 'row-up' ? -1 : 1), rows = state.template.rows;
         if (j >= 0 && j < rows.length) [rows[i],rows[j]] = [rows[j],rows[i]];
-        return drawTemplateRows();
+        persistTemplate();return drawTemplateRows();
       }
-      case 'today-template': return run('today-template', startOneOff);
+      case 'history-prev': case 'history-next':
+        state.historyOffset=Math.max(0,(state.historyOffset||0)+(action==='history-next'?20:-20));return showHistory();
+      case 'today-template': return run('today-template', ()=>templateAction(startOneOff));
       case 'start-template': return run('start:' + id, () => startTemplate(id));
       case 'free-workout': {
         enter('freeStart','Свободная тренировка');
-        view.innerHTML = '<form id="freeWorkoutForm" class="stack"><label class="field card">Название<input name="name" required maxlength="200" value="Свободная тренировка"></label><button class="primary" type="submit">Начать</button><button type="button" class="link-button" data-do="home">Отмена</button></form>'; return;
+        view.innerHTML = '<form id="freeWorkoutForm" class="stack"><label class="field card">Название<input name="name" required maxlength="200" value="'+esc(localState.value.operations.free?.name||'Свободная тренировка')+'"></label><button class="primary" type="submit">Начать</button><button type="button" class="link-button" data-do="home">Отмена</button></form>'; return;
       }
       case 'open-workout': return showWorkout(id);
       case 'cancel-workout': return run('cancel:'+id,async()=>{
         if(!window.confirm('Отменить тренировку? Записанные подходы останутся в истории.'))return;
-        const ticket=screens.version,result=await api('workouts.cancel',{Workout_ID:id},true);
+        const ticket=screens.version;finishing.add(id);
+        let result;
+        try{await queue.flush(id);result=await api('workouts.cancel',{Workout_ID:id},true);}
+        finally{finishing.delete(id);}
         updateWorkout(result);const key='workout:'+id,bundle=cache.peek(key);
         if(bundle)cache.set(key,{...bundle,workout:{...bundle.workout,...result}});
         if(screens.current(ticket)){if(state.screen==='workout'&&cache.peek(key))drawWorkout(id,cache.peek(key));else showHome();}
@@ -605,7 +761,34 @@
         patchList('templates', result, 'Template_ID'); if (screens.current(ticket)) showTemplates();
       });
       case 'add-workout-exercise': return pickExercise(x => { addWorkoutExercise(x).catch(err => notify(message(err), true)); });
+      case 'retry-add-exercise': {
+        const op=localState.value.operations['add:'+state.workoutId+':'+id];
+        if(op)return run('retry-add:'+id,()=>addWorkoutExercise({Exercise_ID:id,Название:op.payload['Название на момент тренировки']}));
+        return;
+      }
       case 'extra-set': return addExtraSet(b.dataset.we);
+      case 'edit-completed': {
+        const w=state.workoutId,bundle=currentBundle();if(!bundle||bundle.workout['Статус']!=='Завершена')return;
+        try{queue.holdManual(w);}catch(_){notify('Не удалось сохранить локальный черновик.',true);return;}
+        state.editWorkout=w;return redrawWorkoutInPlace(w,bundle);
+      }
+      case 'cancel-edit': {
+        const w=state.workoutId;
+        if(!window.confirm('Отменить неподтверждённые изменения? Уже сохранённые изменения останутся.'))return;
+        try{queue.discardManual(w);state.editWorkout=null;redrawWorkoutInPlace(w,currentBundle());}
+        catch(_){notify('Результат отправки неизвестен. Сначала повторите сохранение.',true);}return;
+      }
+      case 'save-completed': return run('save-completed:'+state.workoutId,async()=>{
+        const w=state.workoutId,ticket=screens.version;finishing.add(w);
+        const controls=[...view.querySelectorAll('.setForm')].flatMap(f=>[...f.querySelectorAll('input,button')]);
+        controls.forEach(el=>{el.disabled=true;});
+        try{
+          await queue.flush(w,true);invalidateHistory();
+          if(screens.current(ticket)){state.editWorkout=null;redrawWorkoutInPlace(w,currentBundle());}notify('Изменения сохранены.');
+        }catch(e){if(e.code==='INVALID_SET'&&e.entry){findSetForm(e.entry)?.querySelector('[name="'+e.entry.error.field+'"]')?.focus();notify(e.entry.error.message,true);}
+          else notify('Сохранена только подтверждённая часть. Повторите отправку. '+message(e),true);}
+        finally{finishing.delete(w);controls.forEach(el=>{el.disabled=false;});}
+      });
       case 'finish': return run('finish:' + state.workoutId, async () => {
         const workoutId=state.workoutId,ticket=screens.version;
         if(busy.pending.has('add-exercise:'+workoutId)){notify('Дождитесь добавления упражнения.',true);return;}
@@ -617,7 +800,7 @@
           const result=await api('workouts.finish',{Workout_ID:workoutId},true);
           updateWorkout(result);const key='workout:'+workoutId,bundle=cache.peek(key);
           if(bundle)cache.set(key,{...bundle,workout:{...bundle.workout,...result}});
-          if(screens.current(ticket)&&cache.peek(key))drawWorkout(workoutId,cache.peek(key));
+          if(screens.current(ticket))showHome();
           notify('Тренировка завершена.');
         }catch(e){
           if(e.code==='INVALID_SET'&&e.entry){
@@ -631,6 +814,7 @@
         }
       });
       case 'check-session': return run('session', async () => { const s = await api('session.check'); notify(s.tableAvailable && s.authenticated ? 'Подключение подтверждено.' : 'Проверка не пройдена.', !s.tableAvailable); });
+      case 'retry-sync': queue.resume();notify('Повторная отправка запущена для активных тренировок.');return;
     }
   });
   overlay.addEventListener('click', e => {
@@ -644,6 +828,12 @@
       if (!checkScope()) { e.preventDefault(); e.stopImmediatePropagation(); }
     }, true);
   }
+  for(const root of [nav,view])root.addEventListener('click',e=>{
+    const b=e.target.closest('[data-tab],[data-do]'),w=state.editWorkout;
+    if(!b||!w||!['home','templates','open-workout','free-workout','new-template','exercises'].includes(b.dataset.do)&&!b.dataset.tab)return;
+    if([...queue.entries.values()].some(r=>r.workout===w&&r.manual&&(r.dirty||r.pending))&&
+       !window.confirm('Выйти из редактирования? Локальные изменения останутся на устройстве.')){e.preventDefault();e.stopImmediatePropagation();}
+  },true);
   function persistPlans(){
     if(!localStore||!planKey)return;
     try{localStore.setItem(planKey,JSON.stringify([...state.plans]));}catch(_){notify('Не удалось сохранить план на устройстве.',true);}
@@ -659,6 +849,8 @@
       notify('Хранилище недоступно. Черновики сохраняются только до закрытия приложения.',true);
     }
     planKey=key+':plans';
+    try{localState=new v6.LocalState(localStore,key+':v6');}
+    catch(_){throw {code:'LOCAL_STORAGE_ERROR'};}
     try{for(const [id,plan] of JSON.parse(localStore.getItem(planKey)||'[]'))if(hasId(id)&&plan&&typeof plan==='object')state.plans.set(id,plan);}catch(_){}
     queue=new window.TrainingDiarySetSync.SetQueue({
       storage:localStore,key:key+':sets',scope:draftScope,id:()=>client.createRequestId(),changed:setChanged,
@@ -668,6 +860,12 @@
     queue.resume();
   }
   window.addEventListener('online',()=>{if(queue){if(checkScope())queue.resume();}else if(tg?.initData)init();});
+  window.addEventListener('offline',()=>{state.connection='offline';if(state.screen==='profile')showProfile();});
+  window.addEventListener('beforeunload',e=>{
+    if(state.editWorkout&&queue&&[...queue.entries.values()].some(r=>r.workout===state.editWorkout&&r.manual&&(r.dirty||r.pending))){
+      e.preventDefault();e.returnValue='';
+    }
+  });
   document.addEventListener('visibilitychange', () => { if (sessionScope) checkScope(); });
   async function init() {
     if(booting||queue)return;
@@ -681,13 +879,14 @@
     client = window.TrainingDiaryStagingApi.createClient({ url: cfg.apiUrl, telegramWebApp: tg });
     booting=true;
     try {
-      const b = await api('bootstrap');
+      const b = await api('bootstrap',{includeHistory:false});
       if (!b.authenticated || !b.tableAvailable || b.environment !== 'staging') throw { code: 'INVALID_SERVER_RESPONSE' };
       initSetQueue(b.verifiedTelegramId,b.draftScope);
+      ownSheetUrl=v6.safeSheetUrl(b.spreadsheetUrl);
       for (const key of Object.keys(lists)) {
         const page = b[key]; if (!page || !Array.isArray(page.records)) throw { code: 'INVALID_SERVER_RESPONSE' };
         cache.set(key, page.records);
-        if (page.total > page.records.length) {
+        if (key!=='workouts'&&page.total > page.records.length) {
           const [action, filter] = lists[key];
           cache.load(key, () => pages(action, filter, page)).catch(() => notify('Не удалось загрузить весь список.', true));
         }

@@ -26,6 +26,8 @@
   }
   function payload(e){
     const p={Workout_ID:e.workout,WorkoutExercise_ID:e.exercise,'Номер подхода':e.number,'Повторения':Number(e.values.reps)};
+    if(e.manual)p.editCompleted=true;
+    if(e.manual)p.editCompleted=true;
     if(e.setId){p.Set_ID=e.setId;p.expectedRevision=e.revision;}
     for(const k of ['weight','rest','rir','comment'])p[fields[k]]=e.values[k]===''?'':k==='comment'?e.values[k]:Number(e.values[k]);
     return p;
@@ -59,11 +61,12 @@
       return e;
     }
     get(w,x,n){return this.entries.get(keyOf(w,x,n));}
-    edit(w,x,n,field,value){
+    edit(w,x,n,field,value,manual=false){
       const key=keyOf(w,x,n),e=this.entries.get(key);if(!e||e.deleted)return;
+      if(manual)e.manual=true;
       e.values[field]=String(value);if(field==='weight')e.manualWeight=true;
       e.version++;e.dirty=true;if(e.status!=='conflict')e.status='waiting';e.error=null;
-      this.persist();this.changed(e);if(e.status!=='conflict')this.schedule(key);
+      this.persist();this.changed(e);if(e.status!=='conflict'&&!e.manual)this.schedule(key);
       if(n===1&&field==='weight'){
         for(const [k,r] of this.entries)if(r.workout===w&&r.exercise===x&&r.number>1&&!r.setId&&!r.pending&&!r.manualWeight&&!r.values.reps&&!r.deleted){
           r.values.weight=String(value);this.changed(r);
@@ -76,13 +79,15 @@
       this.persist();return e;
     }
     schedule(key){
+      if(this.entries.get(key)?.manual)return;
       if(this.timers.has(key))this.clear(this.timers.get(key));
       this.timers.set(key,this.now(()=>{this.timers.delete(key);this.save(key).catch(()=>{});},this.delay));
     }
-    async save(key){
+    async save(key,explicit=false){
       if(this.closed)return;
       if(this.running.has(key))return this.running.get(key);
       const e=this.entries.get(key);if(!e||(!e.dirty&&!e.pending))return;
+      if(e.manual&&!explicit)throw {code:'EXPLICIT_SAVE_REQUIRED'};
       const task=this.tail.then(()=>{if(!this.closed&&this.entries.get(key)===e)return this.perform(key,e);}).finally(()=>{this.running.delete(key);});
       this.tail=task.catch(()=>{});
       this.running.set(key,task);return task;
@@ -95,6 +100,8 @@
       if(!e.pending){
         const action=e.deleted?'sets.deleteDraft':'sets.saveDraft';
         const data=e.deleted?{Workout_ID:e.workout,WorkoutExercise_ID:e.exercise,Set_ID:e.setId,expectedRevision:e.revision}:payload(e);
+        if(e.manual)data.editCompleted=true;
+        if(e.manual)data.editCompleted=true;
         data.draftScope=this.scope;
         e.pending={action,data,id:this.id(),version:e.version};this.persist();
       }
@@ -109,8 +116,9 @@
         if(!result?.Set_ID||!result.revision)throw {code:'INVALID_SERVER_RESPONSE'};
         e.setId=result.Set_ID;e.revision=result.revision;e.server=result;e.pending=null;
         e.dirty=e.version!==p.version||!!e.deleted;e.status=e.dirty?'waiting':'saved';e.error=null;
+        if(!e.dirty)e.manual=false;
         this.persist();this.changed(e);
-        if(e.dirty)this.schedule(key);
+        if(e.dirty&&!e.manual)this.schedule(key);
       }catch(err){
         if(err.code==='SET_CONFLICT'){e.pending=null;e.status='conflict';}
         else {
@@ -120,29 +128,48 @@
         e.error={code:err.code||'NETWORK_ERROR'};this.persist();this.changed(e);throw err;
       }
     }
-    remove(w,x,n){
+    remove(w,x,n,manual=false){
       const key=keyOf(w,x,n),e=this.entries.get(key);if(!e)return;
+      if(manual)e.manual=true;
       if(!e.setId&&!e.pending){this.entries.delete(key);e.status='deleted';this.persist();this.changed(e);return;}
-      e.deleted=true;e.dirty=true;e.version++;e.status='waiting';this.persist();this.changed(e);this.schedule(key);
+      e.deleted=true;e.dirty=true;e.version++;e.status='waiting';this.persist();this.changed(e);if(!e.manual)this.schedule(key);
     }
-    async flush(workout){
-      for(const [key,e] of this.entries)if(e.workout===workout&&(e.dirty||e.pending)){
+    async flush(workout,explicit=false){
+      for(const [key,e] of this.entries)if(e.workout===workout&&(e.dirty||e.pending)&&(!e.manual||explicit)){
         if(this.timers.has(key)){this.clear(this.timers.get(key));this.timers.delete(key);}
         for(let i=0;i<20&&(e.dirty||e.pending);i++){
-          await this.save(key);
+          await this.save(key,explicit);
           if(e.status==='invalid')throw {code:'INVALID_SET',entry:e};
           if(!this.entries.has(key))break;
         }
         if(this.entries.has(key)&&(e.dirty||e.pending))throw {code:'SAVE_PENDING',entry:e};
       }
     }
-    resume(){for(const [key,e] of this.entries)if((e.dirty||e.pending)&&e.status!=='conflict')this.schedule(key);}
+    resume(){for(const [key,e] of this.entries)if((e.dirty||e.pending)&&!e.manual&&e.status!=='conflict')this.schedule(key);}
+    holdManual(workout){
+      for(const [key,e] of this.entries)if(e.workout===workout&&(e.dirty||e.pending)){
+        e.manual=true;if(this.timers.has(key)){this.clear(this.timers.get(key));this.timers.delete(key);}
+      }
+      this.persist();
+    }
+    holdManual(workout){
+      for(const [key,e] of this.entries)if(e.workout===workout&&(e.dirty||e.pending)){
+        e.manual=true;if(this.timers.has(key)){this.clear(this.timers.get(key));this.timers.delete(key);}
+      }
+      this.persist();
+    }
+    discardManual(workout){
+      const rows=[...this.entries].filter(([,e])=>e.workout===workout&&e.manual);
+      if(rows.some(([k,e])=>e.pending||this.running.has(k)))throw {code:'SAVE_PENDING'};
+      for(const [k,e] of rows){if(this.timers.has(k)){this.clear(this.timers.get(k));this.timers.delete(k);}this.entries.delete(k);}
+      this.persist();
+    }
     resolve(w,x,n,server,keep){
       const key=keyOf(w,x,n),e=this.entries.get(key);if(!e||e.status!=='conflict')return;
       if(e.deleted&&!server){this.entries.delete(key);e.status='deleted';this.persist();this.changed(e);return;}
       const deleting=e.deleted;e.pending=null;e.deleted=!!(keep&&deleting&&server);e.setId=server?.Set_ID||'';e.revision=server?.revision||'';
       if(!keep){e.values=valuesOf(server);e.dirty=false;e.status=server?'saved':'empty';}
-      else {e.dirty=true;e.status='waiting';this.schedule(key);}
+      else {e.dirty=true;e.status='waiting';if(!e.manual)this.schedule(key);}
       e.version++;this.persist();this.changed(e);
     }
     close(){this.closed=true;for(const t of this.timers.values())this.clear(t);this.timers.clear();}

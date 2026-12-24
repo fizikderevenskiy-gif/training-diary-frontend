@@ -42,3 +42,26 @@ input,select,textarea,.set-row input,.exercise-row input,.exercise-row select{fo
 .setForm [hidden]{display:none}
 .setForm .danger-text{color:var(--bad)}
 @media(max-width:370px){.setForm .step{min-width:26px;padding:3px}.set-control{gap:2px}.setForm .set-row{grid-template-columns:20px minmax(0,1.4fr) minmax(0,1fr)}}
+
+.template-row{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(102px,auto);gap:8px;align-items:start;padding:9px 0;border-bottom:1px solid var(--line)}
+.row-move,.row-name,.row-sets,.set-field{display:grid;gap:4px;min-width:0}
+.row-move button,.row-name button,.row-sets button{min-height:36px}
+.row-name .choose-exercise{white-space:normal;overflow-wrap:anywhere;text-align:left;padding:8px}
+.row-name .link-button{text-align:left;padding:4px}
+.row-sets input{width:42px;padding:6px 2px;text-align:center}
+.row-sets .set-quick{flex-wrap:nowrap;gap:2px}
+.setForm .set-fields,.setForm .set-extra{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+.set-field>span{color:var(--muted);font-size:12px}
+.set-field input{padding:9px 5px;text-align:center}
+.set-control input{flex:1 1 0;min-width:0}
+.setForm .set-quick{gap:3px;flex-wrap:wrap}
+.setForm .step,.template-row .step{border:1px solid var(--line);border-radius:8px;background:#1b2b44;color:var(--text);min-height:36px;min-width:28px;padding:4px;font-weight:700}
+.setForm .set-extra{margin-top:8px}
+.set-extra .set-field:last-child{grid-column:1/-1}
+.set-extra .set-field:last-child input{text-align:left}
+.previous-results{color:var(--muted);font-size:12px;margin:4px 0 8px;overflow-wrap:anywhere}
+.previous-results summary,details>summary{cursor:pointer}
+.section-title>div{min-width:0}
+.section-title>button{flex-shrink:0;white-space:nowrap}
+input,select,textarea,.set-row input,.exercise-row input,.exercise-row select{font-size:16px}
+@media(max-width:360px){.template-row{grid-template-columns:auto minmax(0,1fr)}.row-sets{grid-column:2}.setForm .set-fields,.setForm .set-extra{gap:6px}.setForm .step{min-width:25px;padding:3px}}
